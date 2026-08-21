@@ -1,5 +1,7 @@
+from .client import LLMCallError, RateLimitError
 from .decide import DecisionError, ParseError, decide
 from .registry import DecisionSpec, REGISTRY, UnknownDecisionType, get_spec, register_decision
+from .reliability import circuit_breaker, model_breaker
 from .schemas import (
     GenerateTestCase,
     PrMergeability,
@@ -17,6 +19,10 @@ __all__ = [
     "get_spec",
     "REGISTRY",
     "UnknownDecisionType",
+    "LLMCallError",
+    "RateLimitError",
+    "circuit_breaker",
+    "model_breaker",
     "TicketClassification",
     "RouteFailure",
     "SummarizeChange",
@@ -24,4 +30,4 @@ __all__ = [
     "GenerateTestCase",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"

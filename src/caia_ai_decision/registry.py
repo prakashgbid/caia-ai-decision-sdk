@@ -1,13 +1,22 @@
 """The named-decision registry.
 
-Each entry binds a decision_type to: a Pydantic output schema, a model tier
-(per model-routing-by-complexity), a versioned Jinja prompt template under
-prompts/, and a code-defined default fallback. decide() looks decisions up
-here unless the caller passes explicit schema=/fallback= overrides.
+Each entry binds a decision_type to: a Pydantic output schema, a *model
+pool* (list of LiteLLM model names tried in priority order), a versioned
+Jinja prompt template under prompts/, and a code-defined default
+fallback. decide() looks decisions up here unless the caller passes
+explicit schema=/fallback= overrides.
+
+v0.3.0 introduces model *pools* for smart-routing: on a 429 / rate-limit
+error, decide() rotates to the next model in `models` immediately (no
+sleep+retry-same-model). The legacy `model` field remains for backward
+compatibility — if provided without `models`, it becomes a one-element
+pool. Model-tier semantics (haiku/sonnet/opus) still apply per
+model-routing-by-complexity: put your best-fit model first, then cheaper
+or free-tier fallbacks after it.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .schemas import (
@@ -28,18 +37,34 @@ class UnknownDecisionType(Exception):
 class DecisionSpec:
     decision_type: str
     schema: type
-    model: str
     prompt_template: str
     default_fallback: dict[str, Any] | None
+    # v0.3.0: prefer `models` (ordered pool). `model` retained for
+    # back-compat with 0.2.x callers.
+    models: tuple[str, ...] = ()
+    model: str = ""
+
+    def resolved_models(self) -> tuple[str, ...]:
+        """The pool decide() actually iterates. Prefer `models`; fall
+        back to a single-element pool of `model` when only the legacy
+        field is set. Raises ValueError if neither is set."""
+        if self.models:
+            return self.models
+        if self.model:
+            return (self.model,)
+        raise ValueError(
+            f"DecisionSpec {self.decision_type!r} has no models — "
+            "set either `models=(...)` or the legacy `model=` field."
+        )
 
 
 REGISTRY: dict[str, DecisionSpec] = {}
 
 
 def register_decision(spec: DecisionSpec) -> None:
-    """Register (or overwrite) a decision_type. Safe to call at import time
-    from a consuming service to add app-specific decisions without forking
-    this package."""
+    """Register (or overwrite) a decision_type. Safe to call at import
+    time from a consuming service to add app-specific decisions without
+    forking this package."""
     REGISTRY[spec.decision_type] = spec
 
 
@@ -53,11 +78,17 @@ def get_spec(decision_type: str) -> DecisionSpec:
         ) from exc
 
 
+# ------------------------------------------------------------------
+# Baseline registrations. These all use single-element pools today —
+# consuming services (slice, orchestrator, dispatch) can call
+# register_decision() with their own multi-model pools without forking.
+# ------------------------------------------------------------------
+
 register_decision(
     DecisionSpec(
         decision_type="classify_ticket",
         schema=TicketClassification,
-        model="claude-sonnet",
+        models=("claude-sonnet",),
         prompt_template="classify_ticket.jinja",
         default_fallback={
             "sf_id": "SF-00",
@@ -71,7 +102,7 @@ register_decision(
     DecisionSpec(
         decision_type="route_failure",
         schema=RouteFailure,
-        model="claude-haiku",
+        models=("claude-haiku",),
         prompt_template="route_failure.jinja",
         default_fallback={
             "action": "escalate",
@@ -84,7 +115,7 @@ register_decision(
     DecisionSpec(
         decision_type="summarize_change",
         schema=SummarizeChange,
-        model="claude-haiku",
+        models=("claude-haiku",),
         prompt_template="summarize_change.jinja",
         default_fallback={"summary": "(summary unavailable — LLM call failed 3x)"},
     )
@@ -94,7 +125,7 @@ register_decision(
     DecisionSpec(
         decision_type="is_pr_mergeable",
         schema=PrMergeability,
-        model="claude-opus",
+        models=("claude-opus",),
         prompt_template="is_pr_mergeable.jinja",
         default_fallback={
             "decision": "needs_review",
@@ -107,7 +138,7 @@ register_decision(
     DecisionSpec(
         decision_type="generate_test_case",
         schema=GenerateTestCase,
-        model="claude-sonnet",
+        models=("claude-sonnet",),
         prompt_template="generate_test_case.jinja",
         default_fallback={"code": "", "description": "fallback: test generation unavailable"},
     )

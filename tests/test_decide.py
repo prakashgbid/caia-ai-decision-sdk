@@ -22,7 +22,7 @@ def _mock_llm(monkeypatch, side_effect):
     order across successive calls (last entry repeats once exhausted)."""
     calls = {"n": 0}
 
-    def fake_call_litellm(model, messages, timeout_s):
+    def fake_call_litellm(model, messages, timeout_s, max_tokens=None):
         i = calls["n"]
         calls["n"] += 1
         item = side_effect[min(i, len(side_effect) - 1)]
@@ -151,3 +151,113 @@ def test_cost_cap_blocks_call_and_uses_fallback(monkeypatch):
 def test_unknown_decision_type_raises():
     with pytest.raises(UnknownDecisionType):
         decide("does_not_exist", {})
+
+
+# ---- v0.3.0 smart-routing tests ---------------------------------------
+
+def test_multi_model_pool_rotates_on_ratelimit(monkeypatch):
+    """RateLimitError on model#1 rotates immediately to model#2 (no
+    sleep-then-retry-same). model#2 succeeds, decide returns."""
+    from caia_ai_decision.client import RateLimitError
+
+    register_decision(DecisionSpec(
+        decision_type="_test_rotate",
+        schema=RouteFailure,
+        models=("openrouter-A-free", "openrouter-B-free"),
+        prompt_template="route_failure.jinja",
+        default_fallback={"action": "escalate", "reason": "fallback"},
+    ))
+
+    seen_models: list[str] = []
+
+    def fake_call_litellm(model, messages, timeout_s, max_tokens=None):
+        seen_models.append(model)
+        if model == "openrouter-A-free":
+            raise RateLimitError("429 test")
+        return (
+            json.dumps({"action": "retry", "reason": "ok on B"}),
+            {"prompt_tokens": 1, "completion_tokens": 1},
+            0.01,
+        )
+
+    monkeypatch.setattr(decide_api, "call_litellm", fake_call_litellm)
+    result = decide("_test_rotate", {})
+    assert isinstance(result, RouteFailure)
+    assert result.reason == "ok on B"
+    # A tried exactly once (immediate rotate), B once = 2 total.
+    assert seen_models == ["openrouter-A-free", "openrouter-B-free"], seen_models
+
+
+def test_multi_model_pool_exhausted_uses_fallback(monkeypatch):
+    """All models in the pool rate-limit → drop to registered fallback."""
+    from caia_ai_decision.client import RateLimitError
+
+    register_decision(DecisionSpec(
+        decision_type="_test_exhausted",
+        schema=RouteFailure,
+        models=("openrouter-A-free", "openrouter-B-free"),
+        prompt_template="route_failure.jinja",
+        default_fallback={"action": "escalate", "reason": "pool exhausted fallback"},
+    ))
+
+    def fake_call_litellm(model, messages, timeout_s, max_tokens=None):
+        raise RateLimitError(f"429 on {model}")
+
+    monkeypatch.setattr(decide_api, "call_litellm", fake_call_litellm)
+    result = decide("_test_exhausted", {})
+    assert result.action == "escalate"
+    assert "pool exhausted fallback" in result.reason
+
+
+def test_legacy_model_field_still_works(monkeypatch):
+    """0.2.x callers that set `model=` (singular) still work — pool
+    becomes a single-element tuple."""
+    register_decision(DecisionSpec(
+        decision_type="_test_legacy",
+        schema=RouteFailure,
+        model="claude-haiku",  # legacy field only
+        prompt_template="route_failure.jinja",
+        default_fallback={"action": "escalate", "reason": "unused"},
+    ))
+    spec = REGISTRY["_test_legacy"]
+    assert spec.resolved_models() == ("claude-haiku",)
+
+    def fake_call_litellm(model, messages, timeout_s, max_tokens=None):
+        assert model == "claude-haiku"
+        return (json.dumps({"action": "retry", "reason": "legacy ok"}),
+                {"prompt_tokens": 1, "completion_tokens": 1}, 0.01)
+
+    monkeypatch.setattr(decide_api, "call_litellm", fake_call_litellm)
+    result = decide("_test_legacy", {})
+    assert result.reason == "legacy ok"
+
+
+def test_non_ratelimit_error_retries_same_model_then_rotates(monkeypatch):
+    """Non-ratelimit failures still use backoff-retry-same-model, then
+    rotate to the next model when retries are exhausted."""
+    register_decision(DecisionSpec(
+        decision_type="_test_backoff_then_rotate",
+        schema=RouteFailure,
+        models=("openrouter-A-free", "openrouter-B-free"),
+        prompt_template="route_failure.jinja",
+        default_fallback={"action": "escalate", "reason": "fb"},
+    ))
+
+    seen: list[str] = []
+
+    def fake_call_litellm(model, messages, timeout_s, max_tokens=None):
+        seen.append(model)
+        if model == "openrouter-A-free":
+            # generic transport failure -- decide should retry same model
+            from caia_ai_decision.client import LLMCallError
+            raise LLMCallError("boom")
+        return (json.dumps({"action": "retry", "reason": "B ok"}),
+                {"prompt_tokens": 1, "completion_tokens": 1}, 0.01)
+
+    monkeypatch.setattr(decide_api, "call_litellm", fake_call_litellm)
+    # short retry budget + no real sleep in test
+    monkeypatch.setattr("time.sleep", lambda *_a, **_k: None)
+    result = decide("_test_backoff_then_rotate", {}, max_retries=2)
+    assert result.reason == "B ok"
+    # A tried 2x (max_retries), then B once = 3 total.
+    assert seen == ["openrouter-A-free", "openrouter-A-free", "openrouter-B-free"], seen

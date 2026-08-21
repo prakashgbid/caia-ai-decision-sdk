@@ -17,6 +17,20 @@ class LLMCallError(Exception):
     """Wraps any transport/HTTP failure talking to the LiteLLM proxy."""
 
 
+class RateLimitError(LLMCallError):
+    """LiteLLM/provider returned a rate-limit signal (HTTP 429 or 5xx
+    upstream 'rate limit' message). Smart-routing callers should skip
+    retry-same-model and rotate to the next model in the pool.
+    """
+
+
+def _looks_like_rate_limit(status_code: int, body_text: str) -> bool:
+    if status_code == 429:
+        return True
+    lower = body_text.lower()
+    return "rate limit" in lower or "rate_limit" in lower or "too many requests" in lower
+
+
 def call_litellm(
     model: str,
     messages: list[dict[str, Any]],
@@ -25,9 +39,11 @@ def call_litellm(
 ) -> tuple[str, dict[str, Any], float]:
     """Returns (raw_content_text, usage_dict, wall_time_seconds).
 
-    Raises LLMCallError on any transport/HTTP failure. Callers (decide.py)
-    are responsible for retry/fallback — this function makes exactly one
-    call attempt.
+    Raises RateLimitError when the provider signals a rate limit (so the
+    caller can rotate to the next model in the pool immediately rather
+    than sleeping+retrying the same rate-limited model). Raises
+    LLMCallError on any other transport/HTTP failure. Makes exactly one
+    call attempt — retry/rotate is decide()'s job.
     """
     url = f"{settings.LITELLM_BASE_URL.rstrip('/')}/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -41,8 +57,16 @@ def call_litellm(
     try:
         with httpx.Client(timeout=timeout_s) as client:
             resp = client.post(url, json=payload, headers=headers)
+            if _looks_like_rate_limit(resp.status_code, resp.text or ""):
+                raise RateLimitError(
+                    f"LiteLLM rate-limited model={model!r} status={resp.status_code}"
+                )
             resp.raise_for_status()
             data = resp.json()
+    except httpx.HTTPStatusError as exc:
+        # After raise_for_status already ran the rate-limit check, this
+        # branch handles other 4xx/5xx uniformly.
+        raise LLMCallError(f"LiteLLM call failed for model={model!r}: {exc}") from exc
     except httpx.HTTPError as exc:
         raise LLMCallError(f"LiteLLM call failed for model={model!r}: {exc}") from exc
     wall_time_s = time.monotonic() - start
@@ -53,9 +77,6 @@ def call_litellm(
         raise LLMCallError(f"Malformed LiteLLM response for model={model!r}: {data!r}") from exc
 
     if not content:
-        # Reasoning models (e.g. gpt-oss) can burn the whole token budget on
-        # reasoning_content and return an empty content field — surface that
-        # as a call failure so retry/fallback logic runs.
         raise LLMCallError(
             f"Empty content from model={model!r} "
             f"(finish_reason={data['choices'][0].get('finish_reason')!r})"

@@ -1,11 +1,23 @@
 """The public decide() entrypoint — the only function most callers need.
 
 Code owns the control flow end-to-end: registry lookup, circuit-breaker
-check, cost-cap check, retry-with-backoff, JSON-schema validation, audit
-publish, and fallback. The LLM is a pure function-style leaf: structured
-prompt+context in, structured validated response out. decide() only raises
-DecisionError when there is truly no fallback available — otherwise it
-always returns a validated Pydantic instance.
+check, cost-cap check, *smart model-pool rotation on rate-limits*,
+retry-with-backoff, JSON-schema validation, audit publish, and fallback.
+The LLM is a pure function-style leaf: structured prompt+context in,
+structured validated response out. decide() only raises DecisionError
+when there is truly no fallback available — otherwise it always returns
+a validated Pydantic instance.
+
+v0.3.0 smart-routing loop (per model in `spec.resolved_models()`):
+  * if ModelBreaker says the model is cooling down, skip it
+  * try the model once; on RateLimitError → rotate to next model
+    immediately (no sleep+retry-same-model), and mark this model as a
+    rate-limit hit for the shared ModelBreaker
+  * on other LLMCallError/ParseError → retry same model with backoff
+    up to MAX_RETRIES, then rotate to next model
+  * on success → record decision-type breaker success, publish audit,
+    return
+When the whole pool is exhausted, drop to the registered fallback.
 """
 from __future__ import annotations
 
@@ -17,12 +29,12 @@ from typing import Any, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from .audit import publish_decision_audit
-from .client import LLMCallError, call_litellm
+from .client import LLMCallError, RateLimitError, call_litellm
 from .config import settings
 from .cost_cap import is_over_budget
 from .prompt_loader import build_messages
 from .registry import DecisionSpec, get_spec
-from .reliability import circuit_breaker
+from .reliability import circuit_breaker, model_breaker
 
 logger = logging.getLogger("caia_ai_decision.decide")
 
@@ -30,9 +42,8 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class DecisionError(Exception):
-    """Raised only when the LLM call ultimately failed (or was skipped by
-    the circuit breaker / cost cap) AND no fallback — caller-supplied or
-    registry default — was available."""
+    """Raised only when every model in the pool failed AND no fallback
+    — caller-supplied or registry default — was available."""
 
 
 class ParseError(Exception):
@@ -54,11 +65,11 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
 
 
 def _call_once(
-    spec: DecisionSpec, context: dict[str, Any], out_schema: type[T], timeout_s: float,
-    max_tokens: int | None = None,
+    model: str, spec: DecisionSpec, context: dict[str, Any],
+    out_schema: type[T], timeout_s: float, max_tokens: int | None = None,
 ) -> tuple[T, dict[str, Any], float]:
     messages = build_messages(spec.prompt_template, context)
-    raw_text, usage, wall_time_s = call_litellm(spec.model, messages, timeout_s, max_tokens)
+    raw_text, usage, wall_time_s = call_litellm(model, messages, timeout_s, max_tokens)
     try:
         payload = _extract_json(raw_text)
         instance = out_schema.model_validate(payload)
@@ -68,14 +79,16 @@ def _call_once(
 
 
 def _estimate_cost(model: str, usage: dict[str, Any]) -> float:
-    # Best-effort local estimate for the audit record; caia-token-tracker
-    # (which ingests this same Kafka topic) is the authoritative ledger.
     rates = {
         "claude-haiku": (0.80, 4.00),
         "claude-sonnet": (3.00, 15.00),
         "claude-opus": (15.00, 75.00),
     }
-    per_m_in, per_m_out = rates.get(model, (3.00, 15.00))
+    # Any model whose name starts with "openrouter-...-free" is $0 by contract.
+    if model.startswith("openrouter-") and model.endswith("-free"):
+        per_m_in, per_m_out = (0.0, 0.0)
+    else:
+        per_m_in, per_m_out = rates.get(model, (3.00, 15.00))
     prompt_tokens = usage.get("prompt_tokens", 0) or 0
     completion_tokens = usage.get("completion_tokens", 0) or 0
     return round(
@@ -97,12 +110,15 @@ def _resolve_fallback(
 def _short_circuit(
     decision_type: str, spec: DecisionSpec, fallback_instance: T | None, reason: str
 ) -> T:
-    logger.warning("caia_ai_decision: %s for %s, using fallback without calling LLM", reason, decision_type)
+    logger.warning(
+        "caia_ai_decision: %s for %s, using fallback without calling LLM",
+        reason, decision_type,
+    )
     if fallback_instance is None:
         raise DecisionError(f"{reason} for {decision_type!r} and no fallback provided")
     publish_decision_audit(
         decision_type=decision_type,
-        model=spec.model,
+        model=spec.resolved_models()[0] if (spec.models or spec.model) else "unknown",
         tokens={},
         cost_usd=0.0,
         response=fallback_instance.model_dump(),
@@ -121,9 +137,12 @@ def decide(
     max_retries: int | None = None,
     max_tokens: int | None = None,
 ) -> T:
-    """Call an LLM as a function-style decision leaf. Always returns a
-    validated instance of the decision's schema (never raw text), unless no
-    fallback is available anywhere, in which case DecisionError is raised."""
+    """Call an LLM as a function-style decision leaf. v0.3.0 iterates
+    through the decision's model pool, rotating on rate-limits and
+    honoring per-model cooldowns from ModelBreaker. Always returns a
+    validated instance of the decision's schema (never raw text), unless
+    every model failed and no fallback is available — then DecisionError.
+    """
     spec = get_spec(decision_type)
     out_schema = schema or spec.schema
     timeout_s = timeout if timeout is not None else settings.DEFAULT_TIMEOUT_S
@@ -137,53 +156,69 @@ def decide(
     if is_over_budget():
         return _short_circuit(decision_type, spec, fallback_instance, "global cost cap exceeded")
 
+    pool = spec.resolved_models()
     last_exc: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            instance, usage, wall_time_s = _call_once(spec, context, out_schema, timeout_s, max_tokens)
-            circuit_breaker.record(decision_type, success=True)
-            cost_usd = _estimate_cost(spec.model, usage)
-            publish_decision_audit(
-                decision_type=decision_type,
-                model=spec.model,
-                tokens=usage,
-                cost_usd=cost_usd,
-                response=instance.model_dump(),
-                wall_time_s=wall_time_s,
-                used_fallback=False,
+
+    for pool_idx, model in enumerate(pool):
+        if model_breaker.is_cooling_down(model):
+            logger.info(
+                "caia_ai_decision: skipping model %s for %s (ModelBreaker cooling down)",
+                model, decision_type,
             )
-            return instance
-        except Exception as exc:  # noqa: BLE001 - any LLM/parse/transport failure must
-            # degrade to retry/fallback, never crash the caller. LLMCallError and
-            # ParseError are the expected cases; anything else (e.g. a provider-side
-            # surprise) is treated the same way on purpose.
-            last_exc = exc
-            circuit_breaker.record(decision_type, success=False)
-            wait_s = min(2 ** (attempt - 1), 8)
-            logger.warning(
-                "caia_ai_decision: attempt %d/%d failed for %s (%s)%s",
-                attempt,
-                retries,
-                decision_type,
-                exc,
-                f", retrying in {wait_s}s" if attempt < retries else "",
-            )
-            if attempt < retries:
-                time.sleep(wait_s)
+            continue
+
+        for attempt in range(1, retries + 1):
+            try:
+                instance, usage, wall_time_s = _call_once(
+                    model, spec, context, out_schema, timeout_s, max_tokens,
+                )
+                circuit_breaker.record(decision_type, success=True)
+                cost_usd = _estimate_cost(model, usage)
+                publish_decision_audit(
+                    decision_type=decision_type,
+                    model=model,
+                    tokens=usage,
+                    cost_usd=cost_usd,
+                    response=instance.model_dump(),
+                    wall_time_s=wall_time_s,
+                    used_fallback=False,
+                )
+                return instance
+            except RateLimitError as exc:
+                # Rotate immediately — no sleep, no retry on same model.
+                last_exc = exc
+                circuit_breaker.record(decision_type, success=False)
+                model_breaker.record_ratelimit(model)
+                logger.info(
+                    "caia_ai_decision: rate-limit on model %s for %s "
+                    "(pool position %d/%d) — rotating to next model",
+                    model, decision_type, pool_idx + 1, len(pool),
+                )
+                break  # break attempts loop → outer loop advances to next model
+            except Exception as exc:  # noqa: BLE001 - any other LLM/parse/transport failure
+                last_exc = exc
+                circuit_breaker.record(decision_type, success=False)
+                wait_s = min(2 ** (attempt - 1), 8)
+                logger.warning(
+                    "caia_ai_decision: attempt %d/%d failed on model %s for %s (%s)%s",
+                    attempt, retries, model, decision_type, exc,
+                    f", retrying in {wait_s}s" if attempt < retries else " — will try next model",
+                )
+                if attempt < retries:
+                    time.sleep(wait_s)
+        # If we exhausted retries for this model, loop advances to next.
 
     logger.error(
-        "caia_ai_decision: all %d attempts failed for %s (%s), using fallback",
-        retries,
-        decision_type,
-        last_exc,
+        "caia_ai_decision: entire model pool %s failed for %s (last=%s), using fallback",
+        list(pool), decision_type, last_exc,
     )
     if fallback_instance is None:
         raise DecisionError(
-            f"{decision_type!r} failed {retries}x and no fallback provided"
+            f"{decision_type!r} failed across pool={list(pool)} and no fallback provided"
         ) from last_exc
     publish_decision_audit(
         decision_type=decision_type,
-        model=spec.model,
+        model=pool[-1] if pool else "unknown",
         tokens={},
         cost_usd=0.0,
         response=fallback_instance.model_dump(),
