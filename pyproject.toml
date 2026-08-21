@@ -1,6 +1,6 @@
 [project]
 name = "caia-ai-decision-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared Python SDK for CAIA services to call LLMs as function-style intelligent-decision leaves. Code owns control flow; the LLM only returns structured, schema-validated decisions. Enforces code-first-ai-only-for-decisions."
 readme = "README.md"
 license = { text = "MIT" }

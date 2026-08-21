@@ -4,19 +4,29 @@ builds the two-message payload sent to LiteLLM: a static system turn
 per-call context as JSON. Splitting it this way is what makes prompt
 caching effective — the system turn is byte-identical across calls to the
 same decision_type, only the user turn changes.
+
+v0.2.0 (STOL-6989): consuming services can ship their OWN prompt templates
+next to their register_decision() calls. Set CAIA_DECISION_PROMPT_DIRS to a
+colon-separated list of directories; they are searched BEFORE the SDK's
+built-in prompts/ directory.
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import ChoiceLoader, Environment, FileSystemLoader, select_autoescape
 
 _PROMPTS_DIR = Path(__file__).parent / "prompts"
 
+_EXTRA_DIRS = [d for d in os.getenv("CAIA_DECISION_PROMPT_DIRS", "").split(":") if d]
+
 _env = Environment(
-    loader=FileSystemLoader(str(_PROMPTS_DIR)),
+    loader=ChoiceLoader(
+        [FileSystemLoader(d) for d in _EXTRA_DIRS] + [FileSystemLoader(str(_PROMPTS_DIR))]
+    ),
     autoescape=select_autoescape(disabled_extensions=("jinja",)),
     trim_blocks=True,
     lstrip_blocks=True,

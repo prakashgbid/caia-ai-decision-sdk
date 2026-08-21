@@ -18,7 +18,10 @@ class LLMCallError(Exception):
 
 
 def call_litellm(
-    model: str, messages: list[dict[str, Any]], timeout_s: float
+    model: str,
+    messages: list[dict[str, Any]],
+    timeout_s: float,
+    max_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any], float]:
     """Returns (raw_content_text, usage_dict, wall_time_seconds).
 
@@ -30,7 +33,9 @@ def call_litellm(
     headers = {"Content-Type": "application/json"}
     if settings.LITELLM_API_KEY:
         headers["Authorization"] = f"Bearer {settings.LITELLM_API_KEY}"
-    payload = {"model": model, "messages": messages, "temperature": 0}
+    payload: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
 
     start = time.monotonic()
     try:
@@ -46,6 +51,15 @@ def call_litellm(
         content = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise LLMCallError(f"Malformed LiteLLM response for model={model!r}: {data!r}") from exc
+
+    if not content:
+        # Reasoning models (e.g. gpt-oss) can burn the whole token budget on
+        # reasoning_content and return an empty content field — surface that
+        # as a call failure so retry/fallback logic runs.
+        raise LLMCallError(
+            f"Empty content from model={model!r} "
+            f"(finish_reason={data['choices'][0].get('finish_reason')!r})"
+        )
 
     usage = data.get("usage", {}) or {}
     return content, usage, wall_time_s

@@ -54,10 +54,11 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
 
 
 def _call_once(
-    spec: DecisionSpec, context: dict[str, Any], out_schema: type[T], timeout_s: float
+    spec: DecisionSpec, context: dict[str, Any], out_schema: type[T], timeout_s: float,
+    max_tokens: int | None = None,
 ) -> tuple[T, dict[str, Any], float]:
     messages = build_messages(spec.prompt_template, context)
-    raw_text, usage, wall_time_s = call_litellm(spec.model, messages, timeout_s)
+    raw_text, usage, wall_time_s = call_litellm(spec.model, messages, timeout_s, max_tokens)
     try:
         payload = _extract_json(raw_text)
         instance = out_schema.model_validate(payload)
@@ -118,6 +119,7 @@ def decide(
     fallback: T | dict[str, Any] | None = None,
     timeout: float | None = None,
     max_retries: int | None = None,
+    max_tokens: int | None = None,
 ) -> T:
     """Call an LLM as a function-style decision leaf. Always returns a
     validated instance of the decision's schema (never raw text), unless no
@@ -138,7 +140,7 @@ def decide(
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            instance, usage, wall_time_s = _call_once(spec, context, out_schema, timeout_s)
+            instance, usage, wall_time_s = _call_once(spec, context, out_schema, timeout_s, max_tokens)
             circuit_breaker.record(decision_type, success=True)
             cost_usd = _estimate_cost(spec.model, usage)
             publish_decision_audit(
