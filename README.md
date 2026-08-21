@@ -1,5 +1,17 @@
 # caia-ai-decision-sdk
 
+> **Alpha — API stability not yet guaranteed.** External contributions welcome after v1.0.0. Until then this repo is developed in the open by the CAIA team only. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+[![CI](https://github.com/prakashgbid/caia-ai-decision-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/prakashgbid/caia-ai-decision-sdk/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
+**Install** (PyPI publish pending; install from tag):
+
+```bash
+pip install "caia-ai-decision-sdk @ git+https://github.com/prakashgbid/caia-ai-decision-sdk@v0.3.0"
+```
+
 Shared Python SDK used by CAIA code services to call LLMs as **function-style
 intelligent-decision leaves**. Enforces `code-first-ai-only-for-decisions`:
 code owns control flow, retries, fallbacks, budgets, and audit; the LLM is

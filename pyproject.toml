@@ -3,9 +3,17 @@ name = "caia-ai-decision-sdk"
 version = "0.3.0"
 description = "Shared Python SDK for CAIA services to call LLMs as function-style intelligent-decision leaves. Code owns control flow; the LLM only returns structured, schema-validated decisions. Enforces code-first-ai-only-for-decisions."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
-authors = [{ name = "CAIA Contributors" }]
+authors = [{ name = "Prakash Gbid" }]
+keywords = ["llm", "ai", "decision", "sdk", "structured-output", "openrouter", "litellm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "pydantic>=2.9.2",
     "httpx>=0.27.2",
@@ -32,3 +40,14 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.urls]
+Homepage = "https://github.com/prakashgbid/caia-ai-decision-sdk"
+Repository = "https://github.com/prakashgbid/caia-ai-decision-sdk"
+Issues = "https://github.com/prakashgbid/caia-ai-decision-sdk/issues"
+Changelog = "https://github.com/prakashgbid/caia-ai-decision-sdk/releases"
+
+[tool.semantic_release]
+version_toml = ["pyproject.toml:project.version"]
+branch = "main"
+build_command = "pip install build && python -m build"
